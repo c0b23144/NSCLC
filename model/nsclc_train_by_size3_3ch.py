@@ -38,11 +38,11 @@ LUNG_WL, LUNG_WW = -625, 1250
 N_CHANNELS = 3
 
 # (名前, 下限, 上限)  下限 <= 腫瘍面積 < 上限
-# GROUPS = [
-#     ('35-919px',     0,    919),
-#     ('919-1804px',   919,  1804),
-#     ('1804-10652px', 1804, float('inf')),
-# ]
+GROUPS = [
+    ('35-919px',     0,    919),
+    ('919-1804px',   919,  1804),
+    ('1804-10652px', 1804, float('inf')),
+]
 
 # 腫瘍面積による2群分類
 # 下限 <= 腫瘍面積 < 上限
@@ -50,13 +50,13 @@ N_CHANNELS = 3
 #     ('Small', 0,    1804),
 #     ('Large', 1804, float('inf')),
 # ]
-GROUPS = [('All', 0, float('inf'))]
+#GROUPS = [('All', 0, float('inf'))]
 
 # 学習する群 (3群すべて → モデル3つ)
-#TRAIN_GROUPS = ['1804-10652px']
+TRAIN_GROUPS = ['35-919px', '919-1804px', '1804-10652px']
 # 2群それぞれでモデルを学習
 #TRAIN_GROUPS = ['Small', 'Large']
-TRAIN_GROUPS = ['All']
+#TRAIN_GROUPS = ['All']
 
 # 学習の初期値として読み込むpth (Noneなら最初から学習)
 # ※ 入力が3chになったので、1ch時代のpthはそのままでは読み込めない

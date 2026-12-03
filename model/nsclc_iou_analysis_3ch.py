@@ -54,7 +54,7 @@ from nsclc_eval_by_size3_3ch_modes import (
 # 設定
 # =========================================================
 
-OUTPUT_DIR = "output/size_weight_iou_analysis"
+OUTPUT_DIR = "output/fold1/size_weight_iou_analysis"
 STRATEGY_ORDER = ["all", "two", "three"]
 
 REPORT_BOUNDARIES = GROUP_BOUNDARIES["three"]
