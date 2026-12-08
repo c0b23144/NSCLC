@@ -43,6 +43,9 @@
   - 同一患者をfold全モデルで推論
   - IoU高中低の割合
   - 確信度のヒートマップ、分布
+- plot_sample_iou_fold_comparison.py
+  - サンプルのfold別でIoUが変わってないか、pngで分かりやすく
+  - csv読み込み
 
 ### SegRes系のファイルについて
 3Dデータのセグメンテーション結果(TransAttUnetとの比較)  

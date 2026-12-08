@@ -66,7 +66,7 @@ def get_role_maps(manifest):
     roles = {}
     for fold in FOLDS:
         train_names = base.get_train_names(manifest, fold)
-        test_names = base.get_validation_names(manifest, fold)  # valをTest扱い
+        test_names = base.get_test_names(manifest, fold)  # valをTest扱い
         overlap = train_names & test_names
         if overlap:
             raise RuntimeError(f"Fold {fold}: Train/Test重複: {sorted(overlap)[:5]}")
