@@ -28,12 +28,21 @@
     - small, large, mix, mix + small, mix + large
   - 折れ線にして表示
   - bin3の詳細棒グラフ
+- nsclc_eval_by_size3_3ch
+  - 3chに増やしたモデルの評価
+  - 折れ線にして表示
 - test.py  
   - CT値の範囲の比較、画像表示、オリジナルのCT値表示(一番上)
 - nsclc_eval_ct_patient.py
   - CT値で特徴別モデルを作り、3モデルの評価。横軸をサイズから患者IDに変更
 - nsclc_low_cases.py
   - eval_ct_patient.pyで低いところと高いところのCT値の分布確認
+- nsclc_iou_analysis_3ch_5fold_test_labels.py
+  - train, testの特徴量について調べる(5fold用)
+- nsclc_fold_sample_iou_confidence.py
+  - 同一患者をfold全モデルで推論
+  - IoU高中低の割合
+  - 確信度のヒートマップ、分布
 
 ### SegRes系のファイルについて
 3Dデータのセグメンテーション結果(TransAttUnetとの比較)  

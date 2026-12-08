@@ -66,8 +66,8 @@ RING_ITERATIONS = 5
 
 # The old code silently dropped the 'tumor_size' feature (merge produced
 # tumor_size_x / tumor_size_y). False: tumor_size is included (53 features,
-# as intended). True: reproduce the old Test q-values exactly (52 features).
-LEGACY_VAL_COMPAT = False
+# as intended). True: reproduce the old Validation q-values exactly (52 features).
+LEGACY_TEST_COMPAT = False
 
 SIZE_STRATA = ["All", "Small", "Middle", "Large"]
 MIN_N_PER_GROUP_REPRO = 3   # Low and High each need >= this many to count a fold
@@ -225,7 +225,7 @@ def _names_from_node(node, keys, fold_number, what):
     return names
 
 
-def get_validation_names(manifest, fold_number):
+def get_test_names(manifest, fold_number):
     node = _find_fold_node(manifest, fold_number)
     return _names_from_node(
         node, ("validation_patients", "val", "valid", "validation", "val_patients",
@@ -337,7 +337,7 @@ def assign_size_group(series):
 
 
 # =========================================================
-# Dataset / inference (shared for Train and Test)
+# Dataset / inference (shared for Train and Validation)
 # =========================================================
 def build_patient_dataset(all_pairs):
     """One max-area slice per patient (mode='max') for ALL patients, once.
@@ -402,9 +402,9 @@ def run_inference(ds, name_to_idx, manifest, device):
     rows = []
     expected = {}
     for fold in FOLDS_TO_ANALYZE:
-        splits = {"val": get_validation_names(manifest, fold),
+        splits = {"test": get_test_names(manifest, fold),
                   "train": get_train_names(manifest, fold)}
-        if splits["val"] & splits["train"]:
+        if splits["test"] & splits["train"]:
             raise RuntimeError(f"Fold {fold}: train と validation の患者が重複しています。")
         for split, names in splits.items():
             missing = sorted(n for n in names if n not in name_to_idx)
@@ -522,7 +522,7 @@ def significance_label(p):
 
 
 def stat_frame(df):
-    return df.drop(columns=["tumor_size"], errors="ignore") if LEGACY_VAL_COMPAT else df
+    return df.drop(columns=["tumor_size"], errors="ignore") if LEGACY_TEST_COMPAT else df
 
 
 def _apply_fdr(result, p_col, q_col, decision_col):
@@ -536,7 +536,7 @@ def _apply_fdr(result, p_col, q_col, decision_col):
 
 
 def feature_statistics(df):
-    """Legacy Low/Middle/High table (kept as-is; used for the existing Val output)."""
+    """Legacy Low/Middle/High table (kept as-is; used for the existing Test output)."""
     rows = []
     for col in FEATURE_COLUMNS:
         if col not in df.columns:
@@ -739,9 +739,9 @@ def _slim(st, prefix):
     return s.rename(columns={c: f"{prefix}_{c}" for c in keep})
 
 
-def build_train_val_comparison(train_st, val_st):
+def build_train_test_comparison(train_st, test_st):
     comp = _slim(train_st, "Train").merge(
-        _slim(val_st, "Test"), on=["fold", "size_stratum", "feature_key"], how="outer")
+        _slim(test_st, "Test"), on=["fold", "size_stratum", "feature_key"], how="outer")
     comp.insert(3, C_FEAT, comp["feature_key"].map(FEATURE_JA))
     tq, vq = comp[f"Train_{C_MW_Q}"], comp[f"Test_{C_MW_Q}"]
     tr, vr = comp[f"Train_{C_RB}"], comp[f"Test_{C_RB}"]
@@ -805,9 +805,9 @@ def reproducibility_one(st, prefix):
     return pd.DataFrame(rows)
 
 
-def build_reproducibility(train_st, val_st):
+def build_reproducibility(train_st, test_st):
     t = reproducibility_one(train_st, "Train")
-    v = reproducibility_one(val_st, "Test")
+    v = reproducibility_one(test_st, "Test")
     out = t.merge(v, on=["size_stratum", "feature_key"], how="outer")
     out.insert(2, C_FEAT, out["feature_key"].map(FEATURE_JA))
     both = out["Train_再現"].fillna(False).astype(bool) & out["Test_再現"].fillna(False).astype(bool)
@@ -815,6 +815,73 @@ def build_reproducibility(train_st, val_st):
     out["TrainTest両方で再現(同方向)"] = both & same_dir
     return out
 
+def classify_test_only(comp, ratio=0.5, min_abs=0.1):
+    """Testのみ有意の特徴量を、Trainの効果量で仕分ける。
+    ratio / min_abs は目安の閾値(恣意的なので結果を見て調整)。"""
+    c = comp.copy()
+    tr, te = c[f"Train_{C_RB}"], c[f"Test_{C_RB}"]
+    only = c["判定"] == "Testのみ有意"
+    small_n = ((c[f"Train_{C_NLOW}"] < MIN_N_PER_GROUP_REPRO)
+               | (c[f"Train_{C_NHIGH}"] < MIN_N_PER_GROUP_REPRO))
+    opposite = tr.notna() & te.notna() & (np.sign(tr) != np.sign(te)) & (tr != 0)
+    near_zero = tr.abs() < min_abs
+    similar = (np.sign(tr) == np.sign(te)) & (tr.abs() >= ratio * te.abs()) & ~near_zero
+    c["Testのみ_詳細"] = np.select(
+        [~only, small_n, opposite, near_zero, similar],
+        ["", "Train人数不足(判定不能)", "Test固有の疑い(Trainで逆方向)",
+         "Test固有の疑い(Trainで効果ほぼ0)", "Trainでも同傾向(検出力の問題)"],
+        default="Trainでは弱い(要確認)")
+    return c
+
+def bootstrap_delta_r(comp, train_frames, test_frames, n_boot=2000, seed=0, wide=0.8):
+    """Testのみ有意の特徴量について Δr=r_train-r_test をブートストラップ(患者リサンプル)。
+    Train/Testは同一Fold内で患者が独立なので別々にリサンプルする。pooledは対象外。"""
+    rng = np.random.default_rng(seed)
+
+    def r_of(df, key):
+        g = add_iou_group(df)
+        lo = g.loc[g.iou_group == "Low", key].dropna().values.astype(float)
+        hi = g.loc[g.iou_group == "High", key].dropna().values.astype(float)
+        if len(lo) < 2 or len(hi) < 2:
+            return np.nan
+        u = mannwhitneyu(lo, hi, alternative="two-sided").statistic
+        return 2.0 * u / (len(lo) * len(hi)) - 1.0
+
+    def boot(df, key):
+        n = len(df)
+        out = np.full(n_boot, np.nan)
+        for b in range(n_boot):
+            out[b] = r_of(df.iloc[rng.integers(0, n, n)], key)
+        return out
+
+    rows = []
+    target = comp[(comp["判定"] == "Testのみ有意") & (comp["fold"] != "pooled")]
+    for _, r in target.iterrows():
+        f, stratum, key = r["fold"], r["size_stratum"], r["feature_key"]
+        tr = stat_frame(train_frames[f])
+        te = stat_frame(test_frames[f])
+        if stratum != "All":
+            tr, te = tr[tr.size_group == stratum], te[te.size_group == stratum]
+        r_tr, r_te = r_of(tr, key), r_of(te, key)
+        d = boot(tr, key) - boot(te, key)
+        valid = np.isfinite(d)
+        if valid.sum() < n_boot * 0.5 or not np.isfinite(r_tr):
+            rows.append({"fold": f, "size_stratum": stratum, "feature_key": key,
+                         C_FEAT: FEATURE_JA.get(key, key), "r_Train": r_tr, "r_Test": r_te,
+                         "判定_Δr": "判定不能(Low/High人数不足)"})
+            continue
+        lo_ci, hi_ci = np.percentile(d[valid], [2.5, 97.5])
+        if lo_ci > 0 or hi_ci < 0:
+            lab = "TrainとTestで効果が異なる(Test固有の根拠あり)"
+        elif hi_ci - lo_ci > wide:
+            lab = "区間が広く判定不能(検出力不足の可能性)"
+        else:
+            lab = "差なし(同程度)"
+        rows.append({"fold": f, "size_stratum": stratum, "feature_key": key,
+                     C_FEAT: FEATURE_JA.get(key, key), "r_Train": r_tr, "r_Test": r_te,
+                     "Δr(Train-Test)": r_tr - r_te, "Δr_CI下限": lo_ci, "Δr_CI上限": hi_ci,
+                     "有効bootstrap率": valid.mean(), "判定_Δr": lab})
+    return pd.DataFrame(rows)
 
 def group_counts(frames_by_split):
     rows = []
@@ -860,7 +927,7 @@ def plot_group_boxes(df, path, title):
     plt.close(fig)
 
 
-def plot_train_val_comparison(comp, path):
+def plot_train_test_comparison(comp, path):
     keys = ["1", "2", "3", "pooled"]
     keys = [k for k in keys if k in set(comp["fold"])]
     colors = {"Train・Test共通で有意(同方向)": "tab:red", "Train・Test共通で有意(逆方向)": "tab:purple",
@@ -891,10 +958,10 @@ def plot_train_val_comparison(comp, path):
     plt.close(fig)
 
 
-def plot_reproducibility(train_st, val_st, stratum, path):
+def plot_reproducibility(train_st, test_st, stratum, path):
     folds = [str(f) for f in FOLDS_TO_ANALYZE]
     cols, mats, stars = [], [], []
-    for label, st in (("Train", train_st), ("Test", val_st)):
+    for label, st in (("Train", train_st), ("Test", test_st)):
         for f in folds:
             sub = st[(st["fold"] == f) & (st["size_stratum"] == stratum)].set_index("feature_key")
             cols.append(f"{label}\nFold{f}")
@@ -935,7 +1002,7 @@ def to_csv(df, name):
     df.to_csv(OUTPUT_DIR / name, index=False, encoding="utf-8-sig")
 
 
-def save_legacy_validation_outputs(df):
+def save_legacy_test_outputs(df):
     """Existing Test outputs (names unchanged)."""
     df = stat_frame(df)
     to_csv(df, "test_case_metrics_oof.csv")
@@ -968,7 +1035,7 @@ def case_table(df, rename=False):
     return out.rename(columns=FEATURE_JA) if rename else out
 
 
-def write_limitations(train_df, val_df, extra_notes):
+def write_limitations(train_df, test_df, extra_notes):
     lines = [
         "NSCLC 5-fold Train/Test IoU feature analysis - run configuration and limitations",
         "=" * 80,
@@ -987,23 +1054,23 @@ def write_limitations(train_df, val_df, extra_notes):
         f"Effect sizes          : rank-biserial r = 2U/(n1*n2)-1 (+ means Low > High); epsilon^2 = H/(n-1)",
         f"Reproduced feature    : evaluable in all folds, same direction in all folds, "
         f"q<{FDR_ALPHA} in >= {REPRO_MIN_SIG_FOLDS} folds (Low/High n >= {MIN_N_PER_GROUP_REPRO} per fold)",
-        f"LEGACY_VAL_COMPAT     : {LEGACY_VAL_COMPAT} "
-        f"({'52 features: old Test q-values reproduced' if LEGACY_VAL_COMPAT else '53 features: tumor_size now included; old code silently dropped it'})",
+        f"LEGACY_TEST_COMPAT     : {LEGACY_TEST_COMPAT} "
+        f"({'52 features: old Validation q-values reproduced' if LEGACY_TEST_COMPAT else '53 features: tumor_size now included; old code silently dropped it'})",
         "",
-        f"Test patients   : {val_df['patient_id'].nunique()} (unique; {len(val_df)} rows)",
+        f"Test patients   : {test_df['patient_id'].nunique()} (unique; {len(test_df)} rows)",
         f"Train patient-folds   : {len(train_df)} rows over {train_df['patient_id'].nunique()} unique patients",
         "",
         "LIMITATIONS",
         "1. best_model.pth is selected by the lowest validation loss on the same fold's",
-        "   validation patients. Test IoU is optimistic; treat all Test",
+        "   validation patients. Test-labelled IoU is optimistic; treat all Test",
         "   results as exploratory, not as an unbiased CV estimate.",
         "2. Train patients were used for gradient updates (their max slice is among the",
         "   training slices). Train IoU is optimistic and may be saturated, leaving few",
-        "   Low-IoU patients. Train-Testidation differences mix the generalisation gap",
+        "   Low-IoU patients. Train-Test differences mix the generalisation gap",
         "   and genuine feature effects.",
         "3. Train sets overlap strongly across folds; per-fold Train results are not",
         "   independent replicates. Only Test (disjoint across folds) gives",
-        "   independent replication. Pooled Train uses each patient once (metrics averaged",
+        "   are disjoint across folds. Pooled Train uses each patient once (metrics averaged",
         "   over folds where the patient was a training patient).",
         "4. Per-size-stratum samples (especially Low-IoU groups) are small; read the",
         "   n columns before interpreting p-values or effect sizes.",
@@ -1027,67 +1094,70 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
 
-    print("全患者の最大スライスDataset作成中 (Train/Val共通・決定論的前処理)...")
+    print("全患者の最大スライスDataset作成中 (Train/Test共通・決定論的前処理)...")
     ds, name_to_idx = build_patient_dataset(all_pairs)
     features_df = compute_all_features(ds)
 
     metrics = run_inference(ds, name_to_idx, manifest, device)
     full = merge_features(metrics, features_df)
 
-    val_df = full[full["split"] == "val"].drop(columns=["split"]).reset_index(drop=True)
+    test_df = full[full["split"] == "test"].drop(columns=["split"]).reset_index(drop=True)
     train_df = full[full["split"] == "train"].drop(columns=["split"]).reset_index(drop=True)
 
-    if val_df["patient_id"].duplicated().any():
-        raise RuntimeError(f"Test患者がFold間で重複: "
-                           f"{val_df.loc[val_df.patient_id.duplicated(), 'patient_id'].tolist()[:10]}")
+    if test_df["patient_id"].duplicated().any():
+        raise RuntimeError(f"Validation患者がFold間で重複: "
+                           f"{test_df.loc[test_df.patient_id.duplicated(), 'patient_id'].tolist()[:10]}")
     if train_df.duplicated(["fold", "patient_id"]).any():
         raise RuntimeError("Train: 同一Fold内で患者が重複しています。")
     train_pooled = pool_train_patients(train_df)
 
     # ---- frames used for statistics ----
-    val_frames = {str(f): val_df[val_df.fold == f] for f in FOLDS_TO_ANALYZE}
-    val_frames["pooled"] = val_df
+    test_frames = {str(f): test_df[test_df.fold == f] for f in FOLDS_TO_ANALYZE}
+    test_frames["pooled"] = test_df
     train_frames = {str(f): train_df[train_df.fold == f] for f in FOLDS_TO_ANALYZE}
     train_frames["pooled"] = train_pooled
 
     # ---- existing Test outputs ----
-    save_legacy_validation_outputs(val_df)
+    save_legacy_test_outputs(test_df)
 
     # ---- case tables ----
-    val_g, train_g, pooled_g = add_iou_group(val_df), add_iou_group(train_df), add_iou_group(train_pooled)
-    to_csv(val_g[["fold", "patient_id", "model_group", "size_group", "patient_max_size"]
+    test_g, train_g, pooled_g = add_iou_group(test_df), add_iou_group(train_df), add_iou_group(train_pooled)
+    to_csv(test_g[["fold", "patient_id", "model_group", "size_group", "patient_max_size"]
                  + METRIC_COLUMNS + ["iou_group"]], "test_case_metrics.csv")
     to_csv(train_g[["fold", "patient_id", "model_group", "size_group", "patient_max_size"]
                    + METRIC_COLUMNS + ["iou_group"]], "train_case_metrics.csv")
     to_csv(pooled_g[["patient_id", "n_train_folds", "model_group", "size_group", "patient_max_size"]
                     + METRIC_COLUMNS + ["iou_group"]], "train_case_metrics_pooled_patient.csv")
-    to_csv(case_table(stat_frame(val_g), True), "test_case_features.csv")
+    to_csv(case_table(stat_frame(test_g), True), "test_case_features.csv")
     to_csv(case_table(stat_frame(train_g), True), "train_case_features.csv")
     to_csv(case_table(stat_frame(pooled_g), True), "train_case_features_pooled_patient.csv")
 
     # ---- statistics ----
-    val_st = build_stats_long(val_frames)
+    test_st = build_stats_long(test_frames)
     train_st = build_stats_long(train_frames)
-    to_csv(val_st, "test_low_high_iou_feature_statistics.csv")
-    to_csv(train_st, "train_test_low_high_iou_feature_statistics_legacy.csv")
-    to_csv(group_counts({"Train": train_frames, "Test": val_frames}), "iou_group_counts.csv")
+    to_csv(test_st, "test_low_high_iou_feature_statistics.csv")
+    to_csv(train_st, "train_low_high_iou_feature_statistics.csv")
+    to_csv(group_counts({"Train": train_frames, "Test": test_frames}), "iou_group_counts.csv")
 
-    comp = build_train_val_comparison(train_st, val_st)
+    comp = build_train_test_comparison(train_st, test_st)
+    comp = classify_test_only(comp)
     to_csv(comp, "train_test_feature_comparison.csv")
     to_csv(comp[comp["判定"].str.startswith("Train・Test共通")], "train_test_common_significant_features.csv")
-    repro = build_reproducibility(train_st, val_st)
+    repro = build_reproducibility(train_st, test_st)
     to_csv(repro, "feature_reproducibility_by_fold.csv")
+    delta = bootstrap_delta_r(comp, train_frames, test_frames)   # ← 追加2
+    to_csv(delta, "test_only_delta_r_bootstrap.csv")
 
     # ---- plots ----
-    plot_group_boxes(train_pooled, OUTPUT_DIR / "train_test_feature_comparison_by_iou_group_legacy.png",
+    plot_group_boxes(train_pooled, OUTPUT_DIR / "train_feature_comparison_by_iou_group.png",
                      "Train (pooled, patient-mean IoU over training folds) - feature comparison by IoU group")
-    plot_group_boxes(val_df, OUTPUT_DIR / "test_feature_comparison_by_iou_group.png",
+    plot_group_boxes(test_df, OUTPUT_DIR / "test_feature_comparison_by_iou_group.png",
                      "Test (OOF) - feature comparison by IoU group")
-    plot_train_val_comparison(comp, OUTPUT_DIR / "train_test_feature_comparison.png")
+    plot_train_test_comparison(comp, OUTPUT_DIR / "train_test_feature_comparison.png")
     for stratum in SIZE_STRATA:
         name = "feature_reproducibility_by_fold.png" if stratum == "All" \
             else f"feature_reproducibility_by_fold_{stratum}.png"
-        plot_reproducibility(train_st, val_st, stratum, OUTPUT_DIR / name)
+        plot_reproducibility(train_st, test_st, stratum, OUTPUT_DIR / name)
 
     # ---- console summary + limitations ----
     allp = comp[(comp.fold == "pooled") & (comp.size_stratum == "All")]
@@ -1100,7 +1170,7 @@ def main():
     notes += [f"Reproduced across folds (Train)    : {int(ra['Train_再現'].fillna(False).sum())}",
               f"Reproduced across folds (Val)      : {int(ra['Test_再現'].fillna(False).sum())}",
               f"Reproduced in both, same direction : {int(ra['TrainTest両方で再現(同方向)'].fillna(False).sum())}"]
-    write_limitations(train_df, val_df, notes)
+    write_limitations(train_df, test_df, notes)
     print("\n".join(notes))
     print(f"\n解析完了。出力先: {OUTPUT_DIR}")
 
