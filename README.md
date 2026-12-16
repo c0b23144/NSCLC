@@ -46,6 +46,16 @@
 - plot_sample_iou_fold_comparison.py
   - サンプルのfold別でIoUが変わってないか、pngで分かりやすく
   - csv読み込み
+- analyze_train_fold_iou_difference.py
+  - IoUの差？
+- nsclc_three_model_epoch250_analysis.py
+  - 同サンプルで確信度、精度の違いを確かめる
+
+### モデル統合
+- nsclc_ensemble_compare_3methods.py
+  - いったんやってみた
+- nsclc_ensemble_3method_iou_analysis.py
+  - これメイン
 
 ### SegRes系のファイルについて
 3Dデータのセグメンテーション結果(TransAttUnetとの比較)  
